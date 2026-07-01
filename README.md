@@ -8,6 +8,10 @@ Autonomous coding-agent server that turns a natural-language task into a traced 
 - **Production AI runtime:** Express API, WebSocket live feed, optional Postgres persistence, auth/rate limits, GitHub connector and webhook/invoke/retry surfaces, LangSmith trace resolution, and run-level telemetry.
 - **Reliability discipline:** deterministic verification, file-overlay rollback on retry, scoped tool boundaries, failure catalog, benchmark renderer, load tests, and a done gate that enforces typecheck plus a minimum test baseline.
 
+![Shipyard Agent orchestration workflow](docs/assets/shipyard-agent-workflow-poster.png)
+
+[Watch the 8-second workflow video](docs/assets/shipyard-agent-workflow.mp4)
+
 ![Shipyard agent workflow](docs/assets/shipyard-agent-workflow.svg)
 
 ## Demo
@@ -257,7 +261,8 @@ Remote multi-user deployments still need full same-origin CSRF tokens for every 
 - Reliability report: [docs/RELIABILITY-REPORT-2026-03-26.md](docs/RELIABILITY-REPORT-2026-03-26.md)
 - Dashboard live feed: [docs/DASHBOARD-LIVE-FEED.md](docs/DASHBOARD-LIVE-FEED.md)
 - Security model: [docs/SECURITY.md](docs/SECURITY.md)
-- Workflow visual: [docs/assets/shipyard-agent-workflow.svg](docs/assets/shipyard-agent-workflow.svg)
+- Workflow poster: [docs/assets/shipyard-agent-workflow-poster.png](docs/assets/shipyard-agent-workflow-poster.png)
+- Workflow video: [docs/assets/shipyard-agent-workflow.mp4](docs/assets/shipyard-agent-workflow.mp4)
 
 ## Tradeoffs
 
