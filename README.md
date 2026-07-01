@@ -1,386 +1,284 @@
-# Shipyard -- Autonomous Coding Agent
+# Shipyard Agent
 
-Autonomous coding agent that takes a natural language instruction, decomposes it into steps, makes surgical file edits, verifies correctness via typecheck and tests, and self-corrects through a review loop. Built on LangGraph.
+Autonomous coding-agent server that turns a natural-language task into a traced LangGraph run: plan, coordinate isolated workers, verify with deterministic gates, review, retry or recover, then report evidence.
 
-## Architecture
+## What This Proves
 
-Shipyard runs as a stateful LangGraph `StateGraph` with conditional edges:
+- **Agent orchestration:** a LangGraph `StateGraph` routes `gate -> plan -> coordinate/execute -> verify -> review -> error_recovery -> report`, with worker coordination as the default path and single-agent execution as recovery fallback.
+- **Production AI runtime:** Express API, WebSocket live feed, optional Postgres persistence, auth/rate limits, GitHub connector and webhook/invoke/retry surfaces, LangSmith trace resolution, and run-level telemetry.
+- **Reliability discipline:** deterministic verification, file-overlay rollback on retry, scoped tool boundaries, failure catalog, benchmark renderer, load tests, and a done gate that enforces typecheck plus a minimum test baseline.
 
+![Shipyard agent workflow](docs/assets/shipyard-agent-workflow.svg)
+
+## Demo
+
+Reproducible local demo: [docs/demo.md](docs/demo.md)
+
+Expected run shape:
+
+```json
+{
+  "runId": "9b5c...",
+  "phase": "done",
+  "steps": [
+    { "index": 0, "description": "Inspect target files", "status": "done" },
+    { "index": 1, "description": "Apply focused edit", "status": "done" },
+    { "index": 2, "description": "Add regression test", "status": "done" }
+  ],
+  "verificationResult": { "passed": true, "newErrorCount": 0 },
+  "traceUrl": "https://smith.langchain.com/..."
+}
 ```
-START -> plan -> coordinate -> verify -> review
-                            |-> execute (fallback only)
-                                       |-> done -> report -> END
-                                       |-> retry -> plan (with feedback)
-                                       |-> escalate -> error_recovery
-                                                        |-> plan (retry)
-                                                        |-> report (fatal) -> END
-```
 
-| Node | Model | Purpose |
-|------|-------|---------|
-| `plan` | GPT-5.3 Codex (default) | Decompose instruction into steps, explore codebase |
-| `coordinate` | logic + worker agents | Spawn one worker per vertical step, run verify after every worker, spawn repair workers on failures |
-| `execute` | GPT-5.4 Mini (default) | Single-agent fallback path used only when worker orchestration is disabled for recovery |
-| `verify` | bash | Run lint (if configured) + `tsc --noEmit`; run tests on final step |
-| `review` | GPT-5.3 Codex (default) | Quality gate: continue / done / retry / escalate |
-| `error_recovery` | logic | Decide retry (with file rollback) vs abort |
-| `report` | GPT-5.4 Mini (default) | Summarize results/cost + policy-driven next actions |
+Live surfaces:
 
-Tools: `read_file`, `edit_file` (4-tier surgical edit with fuzzy fallback), `write_file`, `bash`, `grep`, `glob`, `ls`, `web_search`, `spawn_agent`, `ask_user`, `commit_and_open_pr`, `inject_context`.
+- Dashboard: `/dashboard`
+- Runs: `/runs`
+- Benchmarks: `/benchmarks`
+- Health: `/api/health`
+- API reference: [docs/API-REFERENCE.md](docs/API-REFERENCE.md)
 
-Default execution strategy: the parent run stays small-context and orchestration-focused. It plans once, then spawns isolated worker agents for each vertical step. After each worker, Shipyard runs deterministic verification; if verification fails, the coordinator spawns a repair worker for that same step before moving on.
-
-File edits use anchor-based string replacement: exact match, whitespace-normalized, Levenshtein fuzzy (< 10% distance), full rewrite as last resort.
-
-## Prerequisites
-
-- **Node.js** >= 20
-- **pnpm** (any recent version; `npm install -g pnpm`)
-
-## Quick Start
+## Quickstart
 
 ```bash
-git clone <repo-url> ship-agent
-cd ship-agent
 pnpm install
 cp .env.example .env
-# Edit .env -- set OPENAI_API_KEY (and optionally ANTHROPIC_* keys if you select Claude models)
 pnpm dev
 ```
 
-Server starts on `http://localhost:4200`. Verify:
+Server starts on `http://localhost:4200`.
 
 ```bash
 curl http://localhost:4200/api/health
-# {"status":"ok"}
 ```
 
-For production:
+Run the deterministic checks:
+
+```bash
+pnpm type-check
+pnpm test
+```
+
+Production-style local start:
 
 ```bash
 pnpm build
 pnpm start
 ```
 
-For hot reload while editing Shipyard itself:
+Optional features:
 
-```bash
-pnpm dev:watch
+- `OPENAI_API_KEY` is required for real agent runs with the default provider routing.
+- `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` enables Anthropic model selections.
+- `SHIPYARD_DB_URL` enables Postgres-backed run persistence; without it, Shipyard uses memory.
+- `LANGCHAIN_TRACING_V2=true` plus `LANGCHAIN_API_KEY` enables LangSmith tracing.
+- `SHIPYARD_ENABLE_WEB_SEARCH=true` plus `BRAVE_SEARCH_API_KEY` enables the guarded web-search tool.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  User["User, dashboard, API, GitHub webhook"] --> API["Express API + WebSocket"]
+  API --> Gate["gate node"]
+  Gate --> Plan["planner"]
+  Plan --> Coord["coordinator"]
+  Coord --> Workers["isolated worker agents"]
+  Plan --> Execute["single-agent fallback"]
+  Workers --> Verify["verify: typecheck + tests"]
+  Execute --> Verify
+  Verify --> Review["reviewer"]
+  Review -->|done| Report["report"]
+  Review -->|continue| Execute
+  Review -->|retry| Plan
+  Review -->|escalate| Recovery["error_recovery"]
+  Recovery -->|retry planning| Plan
+  Recovery -->|retry execution| Execute
+  Recovery -->|fatal| Report
+  Workers --> Tools["tool registry"]
+  Execute --> Tools
+  Tools --> Files["target repo files"]
+  Tools --> Shell["guarded bash"]
+  Tools --> Search["grep, glob, ls, web_search"]
+  API --> Store["Postgres or in-memory store"]
+  API --> Metrics["metrics, audit, dead letter"]
+  Report --> Trace["LangSmith trace URL"]
 ```
 
-Use plain `pnpm dev` for long-running agent sessions so file changes in the workspace do not restart the server mid-run.
+Request lifecycle:
 
-## Live Deployment
+1. Client submits an instruction through `POST /api/run`, WebSocket `submit`, invoke route, or GitHub connector flow.
+2. `gate` classifies chat vs code work and chooses `plan`, `coordinate`, `execute`, or `end`.
+3. `plan` decomposes the instruction into vertical steps and target files.
+4. `coordinate` dispatches worker agents for planned steps, isolates worker state, merges edits, and falls back when file ownership conflicts.
+5. Tools can read, search, edit, write, run guarded bash, inject context, ask the user, spawn agents, and open PRs through explicit adapters.
+6. `verify` runs deterministic checks and records baseline vs newly introduced errors.
+7. `review` decides `continue`, `done`, `retry`, or `escalate`; retry paths use feedback and file-overlay rollback.
+8. `report` returns final state, cost estimate, next actions, and LangSmith trace URL when tracing is enabled.
 
-- Hostinger
-- Dashboard: `https://agent.ship.187.77.7.226.sslip.io/dashboard`
-- Base URL: `https://agent.ship.187.77.7.226.sslip.io`
+## Agent Design
 
-## Web UI
+Core state lives in `src/graph/state.ts` and tracks the instruction, plan steps, file edits, tool-call history, verification result, review decision, retry count, trace URL, token usage, worker results, and loop diagnostics.
 
-- `/dashboard` — chat-style workspace for ask, plan, and agent runs
-- `/dashboard` left sidebar `Config` tab — runtime model key overrides and GitHub App OAuth repo connection
-- `/settings/connectors/github` — dedicated GitHub connector settings page (GitHub App install flow + repo connect)
-- `/runs` — `Refactoring Runs` view; defaults to repo-touching/code-oriented history and hides pure ask chats
-- `/benchmarks` — benchmark summaries and trend charts
+Primary loop:
 
-## Configuration
+| Stage | Code | Responsibility |
+|---|---|---|
+| Gate | `src/graph/nodes/gate.ts` | Route chat, code, continuation, and direct execution paths. |
+| Plan | `src/graph/nodes/plan.ts` | Inspect repo context and create executable steps. |
+| Coordinate | `src/graph/nodes/coordinate.ts`, `src/multi-agent/*` | Decompose step work, run workers, merge edits, handle conflicts. |
+| Execute | `src/graph/nodes/execute.ts` | Single-agent tool loop used as fallback or sequential mode. |
+| Verify | `src/graph/nodes/verify.ts` | Run typecheck/tests and compute new vs pre-existing errors. |
+| Review | `src/graph/nodes/review.ts` | Deterministic guards plus model review for continue/done/retry/escalate. |
+| Recovery | `src/graph/nodes/error-recovery.ts` | Retry planning/execution or stop with a fatal report. |
+| Report | `src/graph/nodes/report.ts` | Summarize final state, cost, trace, and next actions. |
 
-All env vars are documented in `.env.example`. Copy it and fill in your values.
+Tool boundaries:
 
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `OPENAI_API_KEY` | Yes* | -- | OpenAI API key (`sk-...`) used by default model routing. |
-| `ANTHROPIC_API_KEY` | No | -- | Optional Anthropic API key (`sk-ant-...`) if you explicitly select Claude models. |
-| `ANTHROPIC_AUTH_TOKEN` | No | -- | Optional Anthropic OAuth token (alternative to Anthropic API key). |
-| `ANTHROPIC_BASE_URL` | No | Anthropic default | Custom API base URL (e.g., local proxy for Claude Max) |
-| `SHIPYARD_PORT` | No | `4200` | HTTP + WebSocket server port |
-| `SHIPYARD_WORK_DIR` | No | `cwd()` | Working directory the agent operates in (the target repo) |
-| `SHIPYARD_STALE_RUN_TIMEOUT_MS` | No | `120000` | Fails a run if no graph progress or live tool activity lands within this window. Set `0` to disable. |
-| `SHIPYARD_API_KEY` | No | -- | Bearer token for API authentication. When set, all endpoints except `/api/health` require `Authorization: Bearer <key>`. |
-| `SHIPYARD_ADMIN_TOKEN` | No | -- | Admin token for non-local settings, GitHub install selection, repo connect, and other sensitive write routes. |
-| `SHIPYARD_ENABLE_WEB_SEARCH` | No | `false` | Enables the guarded `web_search` tool for outbound exact-error lookup. |
-| `BRAVE_SEARCH_API_KEY` | No | -- | Brave Search API key used by `web_search` when enabled. |
-| `SHIPYARD_DB_URL` | No | -- | PostgreSQL connection string for persistent run storage. Falls back to in-memory. |
-| `LANGCHAIN_TRACING_V2` | No | `false` | Set `true` to enable LangSmith tracing |
-| `LANGCHAIN_API_KEY` | No | -- | LangSmith API key (also accepts `LANGSMITH_API_KEY`) |
-| `LANGCHAIN_PROJECT` | No | `shipyard` | LangSmith project name (also accepts `LANGSMITH_PROJECT`) |
+- File tools: `read_file`, `edit_file`, `write_file`, `revert_changes`.
+- Search tools: `grep`, `glob`, `ls`, optional `web_search`.
+- Runtime tools: `bash`, `inject_context`, `ask_user`, `spawn_agent`, `commit_and_open_pr`.
+- Edit safety: `edit_file` uses a four-tier cascade: exact match, whitespace-normalized match, Levenshtein fuzzy match, then full rewrite as logged last resort.
+- Bash safety: dangerous commands are blocked and covered by tests.
 
-## API
+Failure recovery:
 
-### `GET /api/health`
+- Retries carry structured review feedback back to planning or execution.
+- File overlays allow rollback when review chooses retry.
+- Watchdogs detect no-edit stalls, repeated tool loops, ambiguous edits, provider errors, auth errors, and max tool rounds.
+- Coordinator conflict handling falls back to safer execution when parallel workers touch shared files.
+- Dead-letter and retry APIs preserve failed invoke/webhook events for replay.
 
-```bash
-curl http://localhost:4200/api/health
-```
+## API Surface
 
-### `POST /api/run`
-
-Submit an instruction. Returns `{ runId }`.
+Core run APIs:
 
 ```bash
 curl -X POST http://localhost:4200/api/run \
   -H "Content-Type: application/json" \
-  -d '{"instruction": "Add strict TypeScript to all files"}'
-```
+  -d '{"instruction":"Add a regression test for the parser edge case"}'
 
-With a supplied execution plan (planner bypass):
-
-```bash
-curl -X POST http://localhost:4200/api/run \
-  -H "Content-Type: application/json" \
-  -d '{
-    "instruction": "Run rebuild vertical 1",
-    "executionPlan": [
-      {"description": "Refactor API surface", "files": ["src/server/routes.ts"]},
-      {"description": "Add regression tests", "files": ["test/server/routes.test.ts"]}
-    ]
-  }'
-```
-
-With context injection:
-
-```bash
-curl -X POST http://localhost:4200/api/run \
-  -H "Content-Type: application/json" \
-  -d '{
-    "instruction": "Refactor auth module",
-    "contexts": [{"label": "CLAUDE.md", "content": "...", "source": "system"}]
-  }'
-```
-
-### `GET /api/runs/:id`
-
-Get full state for a specific run.
-
-```bash
 curl http://localhost:4200/api/runs/<run-id>
-```
 
-### `POST /api/runs/:id/followup`
-
-Append a message to an Ask thread. Follow-ups are queued in-order on the same thread, so you can keep sending asks while another run is still executing. Passing any model selection fields replaces the prior thread selection. Send `"model": null` to clear a stale whole-run override and fall back to the default provider routing.
-
-```bash
 curl -X POST http://localhost:4200/api/runs/<run-id>/followup \
   -H "Content-Type: application/json" \
-  -d '{
-    "instruction": "and now explain the tradeoff",
-    "model": null
-  }'
+  -d '{"instruction":"Now explain the tradeoff"}'
 ```
 
-### `DELETE /api/runs/:id`
+Additional surfaces are documented in [docs/API-REFERENCE.md](docs/API-REFERENCE.md): invoke batch/retry, GitHub webhooks, dead-letter replay, checkpoints, metrics, readiness, benchmark snapshots, model key settings, and GitHub App repo connection.
 
-Remove a run from memory, `results/<id>.json`, and Postgres (if configured). Returns `409` if that run is still executing (stop it first).
+Error behavior is structured for automation:
+
+```json
+{
+  "error": "Human-readable message",
+  "code": "MACHINE_CODE",
+  "details": { "field": "context" }
+}
+```
+
+## Observability
+
+- LangSmith integration is in `src/runtime/langsmith.ts`; it supports `LANGCHAIN_*` and `LANGSMITH_*` env vars.
+- `SHIPYARD_TRACE_PUBLIC=true` creates shareable public trace links for demos and benchmarks.
+- Tool calls, node decisions, parser decisions, token usage, cost, trace URLs, audit events, and live WebSocket events are tracked.
+- Dashboard live feed documents file-edit and tool-activity streaming in [docs/DASHBOARD-LIVE-FEED.md](docs/DASHBOARD-LIVE-FEED.md).
+- Metrics and audit behavior are covered in [docs/SECURITY.md](docs/SECURITY.md) and [docs/ops-metrics.md](docs/ops-metrics.md).
+
+## Evals And Benchmarks
+
+Run tests:
 
 ```bash
-curl -X DELETE http://localhost:4200/api/runs/<run-id>
+pnpm test
 ```
 
-### `GET /api/runs`
-
-List runs with pagination.
+Run the repo done gate:
 
 ```bash
-curl "http://localhost:4200/api/runs?limit=10&offset=0"
+pnpm done:check
 ```
 
-### `POST /api/inject`
-
-Inject context into a running agent (max 500KB).
-
-```bash
-curl -X POST http://localhost:4200/api/inject \
-  -H "Content-Type: application/json" \
-  -d '{"label": "extra-context", "content": "Use zod for all validation"}'
-```
-
-### `POST /api/cancel`
-
-Cancel the current run.
-
-```bash
-curl -X POST http://localhost:4200/api/cancel
-```
-
-### `GET /api/settings/status`
-
-Returns active workdir/repo metadata and whether runtime provider keys are present.
-
-```bash
-curl http://localhost:4200/api/settings/status
-```
-
-### `POST /api/settings/model-keys`
-
-Update runtime model keys for the current server process (used by `/dashboard` Config tab).
-
-```bash
-curl -X POST http://localhost:4200/api/settings/model-keys \
-  -H "Content-Type: application/json" \
-  -d '{"anthropicApiKey":"sk-ant-...","openaiApiKey":"sk-..."}'
-```
-
-### `GET /api/github/install/start`
-
-Starts the GitHub App installation flow (repo selection happens on GitHub).
-
-```bash
-open "http://localhost:4200/api/github/install/start"
-```
-
-### `GET /api/github/install/callback`
-
-Setup URL callback endpoint for GitHub App installation flow. Set this as your GitHub App "Setup URL" using your public deploy URL, for example `https://your-host/api/github/install/callback`. If you run behind a proxy that rewrites host/proto, set `SHIPYARD_PUBLIC_BASE_URL=https://your-host`.
-
-### `POST /api/github/repos`
-
-List accessible repositories for the connected GitHub App installation session.
-
-```bash
-curl -X POST http://localhost:4200/api/github/repos \
-  -H "Content-Type: application/json" \
-  -d '{"query":"my-repo"}'
-```
-
-### `POST /api/github/connect`
-
-Clone/pull the selected repo into `Sessions/connected-repos/` and switch active workdir for future runs (GitHub App installation token).
-
-```bash
-curl -X POST http://localhost:4200/api/github/connect \
-  -H "Content-Type: application/json" \
-  -d '{"repoFullName":"owner/repo"}'
-```
-
-### WebSocket (`ws://localhost:4200/ws`)
-
-```jsonc
-// Client -> Server
-{"type": "submit", "instruction": "..."}
-{"type": "inject", "context": {"label": "...", "content": "..."}}
-{"type": "cancel"}
-{"type": "status"}
-
-// Server -> Client
-{"type": "submitted", "runId": "..."}
-{"type": "state_update", "data": {...}}
-{"type": "status", "data": {...}}
-```
-
-30-second heartbeat (ping/pong). Unresponsive clients are terminated.
-
-### Authentication
-
-When `SHIPYARD_API_KEY` is set, all `/api/*` endpoints (except `/api/health`) require:
-
-```
-Authorization: Bearer <your-key>
-```
-
-### Rate Limiting
-
-- `POST /api/run`: 30 requests/minute per IP
-- `POST /api/runs/:id/followup`: 120 requests/minute per IP
-- Other write endpoints (`inject`, `cancel`, `confirm`, `resume`, deletes`) use their own scoped buckets
-- Read endpoints are not throttled so dashboard polling/history browsing do not block sends
-
-## Benchmarks
-
-Place instruction markdown files in `instructions/` (e.g., `instructions/01-strict-typescript.md`), then:
+Benchmark a seeded instruction:
 
 ```bash
 ./scripts/bench.sh 01-strict-typescript
-```
-
-The harness resets the target repo, captures baseline metrics, starts the server, submits the instruction, polls until completion, runs post-verification (typecheck + tests), and writes a JSON result to `results/`.
-
-Set `SHIPYARD_TARGET` to override the default target repo path. `scripts/setup-target.sh` now honors the same env var, so temp bench clones are safe.
-
-Benchmark docs:
-
-```bash
 pnpm exec tsx scripts/render-benchmarks.ts
 pnpm exec tsx scripts/render-issues.ts
 ```
 
-`bench.sh` refreshes both docs automatically after each benchmark run.
+Evidence:
 
-When a seeded issue changes because of a specific run, use the run-truth updater so the run id, trace, seed JSON, and generated docs stay in sync:
+- Benchmark report: [docs/benchmarks.md](docs/benchmarks.md)
+- Failure catalog: [docs/issues.md](docs/issues.md)
+- Reliability report: [docs/RELIABILITY-REPORT-2026-03-26.md](docs/RELIABILITY-REPORT-2026-03-26.md)
+- Cost notes: [docs/AI-COST.md](docs/AI-COST.md)
 
-```bash
-./scripts/update-run-truth.sh \
-  --issue bare-step-complete-late-step-drift \
-  --run 743fb053-da31-4229-a59d-268485d8cd5d \
-  --status fixed \
-  --patch-status patched \
-  --test-status verified \
-  --benchmark-status verified
-```
+Current benchmark docs include a verified 7/7 step rebuild sequence, LangSmith trace links, token/edit totals, recent swarm failures, and known open failure classes.
 
-Pass `--create` to seed a brand new issue from a run, then rerender `docs/issues.md` and `docs/benchmarks.md` automatically.
+## Deployment
 
-## Tests
+Shipyard is a Node service:
 
 ```bash
-pnpm test
-# or: npx vitest run
+pnpm build
+pnpm start
 ```
 
-226 tests across 18 files. Covers: 4-tier edit cascade, bash safety (dangerous command blocking), LangSmith tracing, REST routes, WebSocket, context store, multi-agent coordination, graph state annotations, and tool registry.
+Current deployment notes in this repo name Hostinger as the live host and expose:
 
-Watch mode:
+- Dashboard: `https://agent.ship.187.77.7.226.sslip.io/dashboard`
+- Base URL: `https://agent.ship.187.77.7.226.sslip.io`
 
-```bash
-pnpm test:watch
+No Dockerfile or Compose file is currently present. Deployment proof is therefore the Node build/start path, env contract in `.env.example`, health/readiness routes, optional Postgres persistence, and the live Hostinger endpoint.
+
+## Security And Privacy
+
+Read [docs/SECURITY.md](docs/SECURITY.md) before exposing beyond localhost.
+
+Implemented surfaces include:
+
+- Global API bearer token through `SHIPYARD_API_KEY`.
+- Invoke/retry bearer or `X-Shipyard-Invoke-Token`.
+- GitHub webhook HMAC via `SHIPYARD_GITHUB_WEBHOOK_SECRET`.
+- Header sanitization for dead-letter persistence.
+- Bot-loop prevention and webhook sender allowlists.
+- Dashboard XSS hardening on user-controlled preview fields.
+- Rate limits on run/followup/write endpoints.
+
+Remote multi-user deployments still need full same-origin CSRF tokens for every state-changing route.
+
+## Evidence Index
+
+- Demo script: [docs/demo.md](docs/demo.md)
+- API schema/reference: [docs/API-REFERENCE.md](docs/API-REFERENCE.md)
+- Architecture presearch: [docs/PRESEARCH.md](docs/PRESEARCH.md)
+- Benchmark report: [docs/benchmarks.md](docs/benchmarks.md)
+- Failure catalog: [docs/issues.md](docs/issues.md)
+- Reliability report: [docs/RELIABILITY-REPORT-2026-03-26.md](docs/RELIABILITY-REPORT-2026-03-26.md)
+- Dashboard live feed: [docs/DASHBOARD-LIVE-FEED.md](docs/DASHBOARD-LIVE-FEED.md)
+- Security model: [docs/SECURITY.md](docs/SECURITY.md)
+- Workflow visual: [docs/assets/shipyard-agent-workflow.svg](docs/assets/shipyard-agent-workflow.svg)
+
+## Tradeoffs
+
+- Worker orchestration improves context isolation but can introduce shared-file conflicts; Shipyard detects overlap and falls back to safer sequential execution.
+- `edit_file` optimizes for surgical changes, but tier-4 full rewrites remain a last-resort escape hatch and are logged as degraded edits.
+- LangSmith public trace links are excellent demo evidence but should be disabled with `SHIPYARD_TRACE_PUBLIC=false` for sensitive work.
+- Docker packaging is not yet represented in-repo; production deploy evidence currently depends on Node build/start plus the external Hostinger host.
+
+## Repo Map
+
+```text
+src/graph/          LangGraph builder, state, routing, and node implementations
+src/multi-agent/    Worker orchestration, isolated worktrees, merge/materialization
+src/tools/          Tool registry and adapters
+src/runtime/        Loop, persistence, checkpoints, LangSmith, shutdown
+src/server/         Express routes, dashboard, WebSocket, GitHub, invoke/retry
+scripts/            Benchmarks, load tests, migrations, done gate, renderers
+test/               Vitest coverage for graph, runtime, server, tools, scripts
+docs/               API, security, benchmarks, reliability, plans, demo assets
 ```
 
-## Project Structure
+## License
 
-```
-src/
-  index.ts                       # Server entry point (port 4200)
-  app.ts                         # Express app, auth middleware, rate limiter
-  config/
-    env.ts                       # Environment configuration
-    client.ts                    # Anthropic SDK client (env-driven only)
-    model-policy.ts              # Model routing + cost estimation
-  graph/
-    state.ts                     # ShipyardState Annotation
-    builder.ts                   # createShipyardGraph()
-    edges.ts                     # Conditional routing logic
-    nodes/
-      plan.ts                    # Planner role
-      execute.ts                 # Coder role: tool calls + file overlay snapshots
-      verify.ts                  # tsc --noEmit + vitest run
-      review.ts                  # Reviewer role: continue/done/retry/escalate
-      error-recovery.ts          # Retry with file rollback, or abort
-      report.ts                  # Summarize results + estimated cost
-      coordinate.ts              # Multi-agent coordination node
-  tools/
-    index.ts                     # Tool registry + dispatch
-    edit-file.ts                 # 4-tier surgical edit
-    hooks.ts                     # Tool call hooks (cost accumulation)
-    read-file.ts, write-file.ts, bash.ts, grep.ts, glob.ts, ls.ts
-    spawn-agent.ts, ask-user.ts, inject-context.ts
-  server/
-    routes.ts                    # REST endpoints (CRUD, pagination, validation)
-    ws.ts                        # WebSocket handler + heartbeat
-  runtime/
-    loop.ts                      # Instruction queue + dispatch + trace resolution
-    persistence.ts               # DB CRUD (Postgres or in-memory)
-    langsmith.ts                 # Tracing + public share links
-  multi-agent/
-    supervisor.ts                # Task decomposition + worker dispatch
-    worker.ts                    # Isolated sub-graph worker
-    merge.ts                     # Conflict detection + edit merging
-  context/
-    store.ts                     # Context registry
-    injector.ts                  # System prompt builder
-scripts/
-  bench.sh                       # Benchmark harness
-  migrations/
-    001-init.sql                 # DDL: shipyard_runs, shipyard_messages, shipyard_contexts
-test/                            # 18 test files, 226 tests
-```
+No license file is currently present in this repository.
